@@ -1,0 +1,579 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { execSync } = require('child_process');
+
+const KIT = path.join(__dirname, '..');
+const DEFAULT_VENDOR = path.join(__dirname, 'vendor', 'language-pack');
+const DEFAULT_DICT = path.join(__dirname, 'i18n', 'cursor-ko.json');
+
+function fail(message) {
+  process.exitCode = 1;
+  throw new Error(message);
+}
+
+function sha256(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function readText(file) {
+  const buf = fs.readFileSync(file);
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return { bom: true, text: buf.slice(3).toString('utf8'), buf };
+  }
+  return { bom: false, text: buf.toString('utf8'), buf };
+}
+
+function writeAtomic(file, data) {
+  const tmp = file + '.writing';
+  fs.writeFileSync(tmp, data);
+  fs.copyFileSync(tmp, file);
+  fs.rmSync(tmp, { force: true });
+}
+
+function writeText(file, text, bom) {
+  const body = Buffer.from(text, 'utf8');
+  writeAtomic(file, bom ? Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), body]) : body);
+}
+
+function placeholders(text) {
+  return [...String(text).matchAll(/\{(\d+)\}/g)].map((m) => m[1]).sort().join(',');
+}
+
+function icons(text) {
+  return [...String(text).matchAll(/\$\([^)]*\)/g)].map((m) => m[0]).sort().join('|');
+}
+
+function safeKo(en, ko) {
+  if (typeof ko !== 'string' || ko.length === 0) return null;
+  if (placeholders(en) !== placeholders(ko)) return null;
+  if (icons(en) !== icons(ko)) return null;
+  const enLines = String(en).split('\n').length;
+  if (enLines !== ko.split('\n').length) return null;
+  return ko;
+}
+
+function loadJson(file) {
+  const { text } = readText(file);
+  return JSON.parse(text);
+}
+
+function cursorRunning() {
+  if (process.platform !== 'win32') return false;
+  try {
+    const out = execSync('tasklist /FI "IMAGENAME eq Cursor.exe" /NH', { encoding: 'utf8' });
+    return /Cursor\.exe/i.test(out);
+  } catch {
+    return false;
+  }
+}
+
+function parseArgs(argv) {
+  const out = {
+    cmd: argv[2] || 'help',
+    root: process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'cursor') : '',
+    home: require('os').homedir(),
+    appdata: process.env.APPDATA || '',
+    vendor: DEFAULT_VENDOR,
+    dict: DEFAULT_DICT,
+    backup: process.env.CURSOR_KO_BACKUP || path.join(__dirname, 'backup'),
+    allowRunning: false,
+  };
+  for (let i = 3; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--root') out.root = argv[++i];
+    else if (a === '--home') out.home = argv[++i];
+    else if (a === '--appdata') out.appdata = argv[++i];
+    else if (a === '--vendor') out.vendor = argv[++i];
+    else if (a === '--dict') out.dict = argv[++i];
+    else if (a === '--backup') out.backup = argv[++i];
+    else if (a === '--allow-running') out.allowRunning = true;
+    else fail('알 수 없는 인자: ' + a);
+  }
+  out.root = path.resolve(out.root);
+  out.home = path.resolve(out.home);
+  out.appdata = path.resolve(out.appdata);
+  return out;
+}
+
+function pathsOf(opt) {
+  const app = path.join(opt.root, 'resources', 'app');
+  return {
+    root: path.resolve(opt.root),
+    app,
+    product: path.join(app, 'product.json'),
+    messages: path.join(app, 'out', 'nls.messages.json'),
+    keys: path.join(app, 'out', 'nls.keys.json'),
+    extensions: path.join(app, 'extensions'),
+    argv: path.join(opt.home, '.cursor', 'argv.json'),
+    prefs: path.join(opt.appdata, 'Cursor', 'molten', 'prefs.json'),
+    userExtensions: path.join(opt.home, '.cursor', 'extensions'),
+    languagepacks: path.join(opt.appdata, 'Cursor', 'languagepacks.json'),
+    clp: path.join(opt.appdata, 'Cursor', 'clp'),
+    state: path.join(opt.backup, 'state.json'),
+    messagesBackup: path.join(opt.backup, 'nls.messages.json'),
+  };
+}
+
+function readState(file) {
+  if (!fs.existsSync(file)) return null;
+  return loadJson(file);
+}
+
+function writeState(file, state) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  writeText(file, JSON.stringify(state, null, 2), false);
+}
+
+function loadDict(file) {
+  if (!fs.existsSync(file)) return { byEnglish: {}, byKey: {} };
+  const data = loadJson(file);
+  return { byEnglish: data.byEnglish || {}, byKey: data.byKey || {} };
+}
+
+function loadPack(vendor) {
+  const file = path.join(vendor, 'translations', 'main.i18n.json');
+  if (!fs.existsSync(file)) fail('언어팩이 없습니다: ' + file);
+  const data = loadJson(file);
+  const pkg = loadJson(path.join(vendor, 'package.json'));
+  const extDir = path.join(vendor, 'translations', 'extensions');
+  const packIds = new Set(
+    fs.readdirSync(extDir)
+      .filter((name) => name.endsWith('.i18n.json'))
+      .map((name) => name.slice(0, -'.i18n.json'.length))
+  );
+  return { contents: data.contents || {}, version: pkg.version, publisher: pkg.publisher, name: pkg.name, packIds };
+}
+
+function buildReuse(keys, messages, contents) {
+  const counters = new Map();
+  let index = 0;
+  for (const [mod, ks] of keys) {
+    const block = contents[mod] || {};
+    for (const key of ks) {
+      const en = messages[index++];
+      if (Object.prototype.hasOwnProperty.call(block, key)) {
+        const ko = safeKo(en, block[key]);
+        if (ko !== null) {
+          if (!counters.has(en)) counters.set(en, new Map());
+          const bucket = counters.get(en);
+          bucket.set(ko, (bucket.get(ko) || 0) + 1);
+        }
+      }
+    }
+  }
+  const reuse = new Map();
+  for (const [en, bucket] of counters) {
+    let best = null;
+    let count = -1;
+    for (const [ko, n] of bucket) {
+      if (n > count) {
+        best = ko;
+        count = n;
+      }
+    }
+    reuse.set(en, best);
+  }
+  return reuse;
+}
+
+function translateMessages(keys, messages, contents, dict) {
+  if (keys.reduce((sum, pair) => sum + pair[1].length, 0) !== messages.length) {
+    fail('nls.keys.json과 nls.messages.json 개수가 다릅니다.');
+  }
+  const reuse = buildReuse(keys, messages, contents);
+  const stats = { pack: 0, dict: 0, reuse: 0, english: 0 };
+  const out = [];
+  let index = 0;
+  for (const [mod, ks] of keys) {
+    const block = contents[mod] || {};
+    for (const key of ks) {
+      const en = messages[index++];
+      const keyed = dict.byKey[mod + '\n' + key];
+      const fromKey = keyed === undefined ? null : safeKo(en, keyed);
+      if (fromKey !== null) {
+        out.push(fromKey);
+        stats.dict++;
+        continue;
+      }
+      if (Object.prototype.hasOwnProperty.call(block, key)) {
+        const fromPack = safeKo(en, block[key]);
+        if (fromPack !== null) {
+          out.push(fromPack);
+          stats.pack++;
+          continue;
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(dict.byEnglish, en)) {
+        const fromDict = safeKo(en, dict.byEnglish[en]);
+        if (fromDict !== null) {
+          out.push(fromDict);
+          stats.dict++;
+          continue;
+        }
+      }
+      if (reuse.has(en)) {
+        out.push(reuse.get(en));
+        stats.reuse++;
+        continue;
+      }
+      out.push(en);
+      stats.english++;
+    }
+  }
+  return { messages: out, stats };
+}
+
+function readStringField(text, key) {
+  const re = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`);
+  const match = text.match(re);
+  if (!match) return null;
+  return JSON.parse('"' + match[1] + '"');
+}
+
+function setStringField(text, key, value) {
+  const encoded = `"${key}": ${JSON.stringify(value)}`;
+  const re = new RegExp(`"${key}"\\s*:\\s*"(?:\\\\.|[^"\\\\])*"`);
+  if (re.test(text)) return text.replace(re, encoded);
+  const at = text.lastIndexOf('}');
+  if (at < 0) fail('JSON 형식이 아닙니다: ' + key);
+  const head = text.slice(0, at).replace(/\s*$/, '');
+  const comma = head.endsWith('{') ? '' : ',';
+  return head + comma + `\n  "${key}": ${JSON.stringify(value)}\n` + text.slice(at);
+}
+
+function removeStringField(text, key) {
+  let next = text.replace(new RegExp(`,(\\s*)"${key}"\\s*:\\s*"(?:\\\\.|[^"\\\\])*"`), '');
+  next = next.replace(new RegExp(`"${key}"\\s*:\\s*"(?:\\\\.|[^"\\\\])*"\\s*,\\s*`), '');
+  next = next.replace(new RegExp(`\\n[ \\t]*"${key}"\\s*:\\s*"(?:\\\\.|[^"\\\\])*"\\s*,?`), '');
+  return next;
+}
+
+function setLocale(text, locale) {
+  const encoded = `"locale": ${JSON.stringify(locale)}`;
+  if (/"locale"\s*:/.test(text)) {
+    return text.replace(/"locale"\s*:\s*"(?:\\.|[^"\\])*"/, encoded);
+  }
+  const at = text.indexOf('{');
+  if (at < 0) return `{\n\t${encoded}\n}\n`;
+  return text.slice(0, at + 1) + `\n\t${encoded},` + text.slice(at + 1);
+}
+
+function removeLocale(text) {
+  let next = text.replace(/\n[ \t]*"locale"\s*:\s*"(?:\\.|[^"\\])*"\s*,?/, '');
+  next = next.replace(/"locale"\s*:\s*"(?:\\.|[^"\\])*"\s*,\s*/, '');
+  return next;
+}
+
+function clearLanguageCache(p) {
+  if (fs.existsSync(p.languagepacks)) fs.rmSync(p.languagepacks, { force: true });
+  if (fs.existsSync(p.clp)) fs.rmSync(p.clp, { recursive: true, force: true });
+}
+
+function installLanguagePack(opt, p, pack, state) {
+  fs.mkdirSync(p.userExtensions, { recursive: true });
+  const dirName = `${pack.publisher}.${pack.name}-${pack.version}`;
+  const dest = path.join(p.userExtensions, dirName);
+  const existing = fs.readdirSync(p.userExtensions).filter((name) => name.startsWith(`${pack.publisher}.${pack.name}-`));
+  if (existing.length > 0 && !state.installedExtension) {
+    console.log('이미 설치된 한글 언어팩을 사용합니다: ' + existing[0]);
+    return state;
+  }
+  fs.rmSync(dest, { recursive: true, force: true });
+  fs.cpSync(opt.vendor, dest, { recursive: true });
+  state.installedExtension = true;
+  state.extensionDir = dirName;
+  console.log('한글 언어팩 설치: ' + dirName);
+  return state;
+}
+
+function removeLanguagePack(p, state) {
+  if (!state.installedExtension || !state.extensionDir) return;
+  fs.rmSync(path.join(p.userExtensions, state.extensionDir), { recursive: true, force: true });
+}
+
+function writeExtensionOverlays(p, pack, dict, state) {
+  const created = [];
+  if (!fs.existsSync(p.extensions)) return created;
+  for (const name of fs.readdirSync(p.extensions)) {
+    const dir = path.join(p.extensions, name);
+    const nlsPath = path.join(dir, 'package.nls.json');
+    const pkgPath = path.join(dir, 'package.json');
+    if (!fs.existsSync(nlsPath) || !fs.existsSync(pkgPath)) continue;
+    const pkg = loadJson(pkgPath);
+    const id = `${pkg.publisher}.${pkg.name}`;
+    if (pack.packIds.has(id)) continue;
+    const nls = loadJson(nlsPath);
+    const ko = {};
+    let changed = false;
+    for (const [key, en] of Object.entries(nls)) {
+      const translated = safeKo(en, dict.byEnglish[en]);
+      ko[key] = translated === null ? en : translated;
+      if (ko[key] !== en) changed = true;
+    }
+    if (!changed) continue;
+    const rel = path.join('extensions', name, 'package.nls.ko.json');
+    writeText(path.join(p.app, rel), JSON.stringify(ko, null, 2), false);
+    created.push(rel.replace(/\\/g, '/'));
+  }
+  state.createdNlsKo = created;
+  return created;
+}
+
+function removeExtensionOverlays(p, state) {
+  for (const rel of state.createdNlsKo || []) {
+    fs.rmSync(path.join(p.app, rel), { force: true });
+  }
+}
+
+function apply(opt) {
+  if (!opt.allowRunning && cursorRunning()) {
+    fail('Cursor가 실행 중입니다. 트레이까지 종료한 뒤 다시 실행하세요.');
+  }
+  const p = pathsOf(opt);
+  for (const file of [p.product, p.messages, p.keys]) {
+    if (!fs.existsSync(file)) fail('Cursor 설치를 찾지 못했습니다: ' + file);
+  }
+  const product = loadJson(p.product);
+  const dict = loadDict(opt.dict);
+  const pack = loadPack(opt.vendor);
+  let state = readState(p.state);
+  if (state && path.resolve(state.installRoot) !== p.root) {
+    fail('백업이 다른 설치 경로입니다: ' + state.installRoot);
+  }
+
+  const current = readText(p.messages);
+  const currentSha = sha256(current.buf);
+  if (!state) {
+    state = {
+      installRoot: path.resolve(opt.root),
+      prefsLanguageBefore: null,
+      prefsHadLanguage: false,
+      argvCreated: false,
+      argvLocaleBefore: null,
+      argvHadLocale: false,
+      installedExtension: false,
+      createdNlsKo: [],
+    };
+    if (fs.existsSync(p.prefs)) {
+      const prefs = readText(p.prefs);
+      const language = readStringField(prefs.text, 'language');
+      state.prefsHadLanguage = language !== null;
+      state.prefsLanguageBefore = language;
+    }
+    if (fs.existsSync(p.argv)) {
+      const argvFile = readText(p.argv);
+      const locale = readStringField(argvFile.text, 'locale');
+      state.argvHadLocale = locale !== null;
+      state.argvLocaleBefore = locale;
+    } else {
+      state.argvCreated = true;
+    }
+  }
+
+  fs.mkdirSync(opt.backup, { recursive: true });
+  const backupSha = fs.existsSync(p.messagesBackup) ? sha256(fs.readFileSync(p.messagesBackup)) : null;
+  const backupIsOriginal = Boolean(state.originalSha) && backupSha === state.originalSha;
+  let englishBuf;
+  if (backupIsOriginal && (currentSha === state.originalSha || currentSha === state.patchedSha || !state.patchedSha)) {
+    englishBuf = fs.readFileSync(p.messagesBackup);
+  } else {
+    fs.copyFileSync(p.messages, p.messagesBackup);
+    englishBuf = current.buf;
+    state.originalSha = currentSha;
+    writeState(p.state, state);
+  }
+
+  const english = JSON.parse(englishBuf.toString('utf8').replace(/^\uFEFF/, ''));
+  const keys = loadJson(p.keys);
+  const translated = translateMessages(keys, english, pack.contents, dict);
+  const body = Buffer.from(JSON.stringify(translated.messages), 'utf8');
+  writeAtomic(p.messages, body);
+  state.productVersion = product.version;
+  state.patchedSha = sha256(body);
+  state.stats = translated.stats;
+
+  if (fs.existsSync(p.prefs)) {
+    const prefs = readText(p.prefs);
+    writeText(p.prefs, setStringField(prefs.text, 'language', 'ko'), prefs.bom);
+  } else {
+    fs.mkdirSync(path.dirname(p.prefs), { recursive: true });
+    writeText(p.prefs, '{\n  "language": "ko"\n}\n', false);
+    state.prefsCreated = true;
+  }
+
+  if (fs.existsSync(p.argv)) {
+    const argvFile = readText(p.argv);
+    writeText(p.argv, setLocale(argvFile.text, 'ko'), argvFile.bom);
+  } else {
+    fs.mkdirSync(path.dirname(p.argv), { recursive: true });
+    writeText(p.argv, '{\n\t"locale": "ko"\n}\n', false);
+    state.argvCreated = true;
+  }
+
+  installLanguagePack(opt, p, pack, state);
+  writeExtensionOverlays(p, pack, dict, state);
+  clearLanguageCache(p);
+  writeState(p.state, state);
+
+  const s = translated.stats;
+  console.log(`Cursor ${product.version} 한글 패치를 적용했습니다.`);
+  console.log(`워크벤치 문장 ${s.pack + s.dict + s.reuse + s.english}개: 언어팩 ${s.pack}, 사전 ${s.dict}, 동일문장 ${s.reuse}, 영어 유지 ${s.english}`);
+  console.log('Grok Build 언어를 한국어로 바꿨습니다. Cursor를 다시 실행하세요.');
+}
+
+function restore(opt) {
+  if (!opt.allowRunning && cursorRunning()) {
+    fail('Cursor가 실행 중입니다. 트레이까지 종료한 뒤 다시 실행하세요.');
+  }
+  const p = pathsOf(opt);
+  const state = readState(p.state);
+  if (!state) fail('적용된 패치 기록이 없습니다.');
+  if (path.resolve(state.installRoot) !== path.resolve(opt.root)) {
+    fail('백업이 다른 설치 경로입니다: ' + state.installRoot);
+  }
+  if (fs.existsSync(p.messages) && state.patchedSha) {
+    const currentSha = sha256(fs.readFileSync(p.messages));
+    if (currentSha === state.patchedSha && fs.existsSync(p.messagesBackup)) {
+      fs.copyFileSync(p.messagesBackup, p.messages);
+    } else if (currentSha !== state.originalSha) {
+      console.log('nls.messages.json이 패치 이후 바뀌었습니다. 그 파일은 되돌리지 않습니다.');
+    }
+  }
+  removeExtensionOverlays(p, state);
+  if (fs.existsSync(p.prefs)) {
+    const prefs = readText(p.prefs);
+    let text = prefs.text;
+    if (state.prefsCreated) {
+      fs.rmSync(p.prefs, { force: true });
+    } else if (state.prefsHadLanguage) {
+      text = setStringField(text, 'language', state.prefsLanguageBefore);
+      writeText(p.prefs, text, prefs.bom);
+    } else {
+      writeText(p.prefs, removeStringField(text, 'language'), prefs.bom);
+    }
+  }
+  if (state.argvCreated) {
+    fs.rmSync(p.argv, { force: true });
+  } else if (fs.existsSync(p.argv)) {
+    const argvFile = readText(p.argv);
+    const text = state.argvHadLocale
+      ? setLocale(argvFile.text, state.argvLocaleBefore)
+      : removeLocale(argvFile.text);
+    writeText(p.argv, text, argvFile.bom);
+  }
+  removeLanguagePack(p, state);
+  clearLanguageCache(p);
+  fs.rmSync(p.state, { force: true });
+  console.log('영문 원본으로 되돌렸습니다. Cursor를 다시 실행하세요.');
+}
+
+function report(opt) {
+  const p = pathsOf(opt);
+  if (!fs.existsSync(p.messages)) fail('Cursor 설치를 찾지 못했습니다: ' + p.messages);
+  const product = loadJson(p.product);
+  const dict = loadDict(opt.dict);
+  const pack = loadPack(opt.vendor);
+  const state = readState(p.state);
+  const englishBuf = state && state.patchedSha && sha256(fs.readFileSync(p.messages)) === state.patchedSha
+    ? fs.readFileSync(p.messagesBackup)
+    : fs.readFileSync(p.messages);
+  const english = JSON.parse(englishBuf.toString('utf8').replace(/^\uFEFF/, ''));
+  const translated = translateMessages(loadJson(p.keys), english, pack.contents, dict);
+  const s = translated.stats;
+  let language = '(파일 없음)';
+  if (fs.existsSync(p.prefs)) language = readStringField(readText(p.prefs).text, 'language') || 'system';
+  let locale = '(파일 없음)';
+  if (fs.existsSync(p.argv)) locale = readStringField(readText(p.argv).text, 'locale') || '(설정 없음)';
+  console.log(`Cursor ${product.version}`);
+  console.log(`Grok Build 언어: ${language}`);
+  console.log(`워크벤치 locale: ${locale}`);
+  console.log(`문장: 언어팩 ${s.pack}, 사전 ${s.dict}, 동일문장 ${s.reuse}, 영어 유지 ${s.english}`);
+  console.log(state ? '패치 기록 있음' : '패치 기록 없음');
+}
+
+function selfCheck() {
+  const root = fs.mkdtempSync(path.join(require('os').tmpdir(), 'cursor-ko-'));
+  const home = path.join(root, 'home');
+  const appdata = path.join(root, 'appdata');
+  const vendor = path.join(root, 'vendor');
+  const backup = path.join(root, 'backup');
+  const dict = path.join(root, 'cursor-ko.json');
+  const app = path.join(root, 'install', 'resources', 'app');
+  fs.mkdirSync(path.join(app, 'out'), { recursive: true });
+  fs.mkdirSync(path.join(app, 'extensions', 'cursor-always-local'), { recursive: true });
+  fs.mkdirSync(path.join(vendor, 'translations', 'extensions'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.cursor'), { recursive: true });
+  fs.mkdirSync(path.join(appdata, 'Cursor', 'molten'), { recursive: true });
+  writeText(path.join(app, 'product.json'), JSON.stringify({ version: '9.9.9' }), false);
+  writeText(path.join(app, 'out', 'nls.keys.json'), JSON.stringify([['mod/a', ['k1', 'k2', 'k3']]]), false);
+  const original = ['Hello {0}', 'Save', 'Only English'];
+  writeText(path.join(app, 'out', 'nls.messages.json'), JSON.stringify(original), false);
+  writeText(path.join(app, 'extensions', 'cursor-always-local', 'package.json'), JSON.stringify({ publisher: 'anysphere', name: 'cursor-always-local' }), false);
+  writeText(path.join(app, 'extensions', 'cursor-always-local', 'package.nls.json'), JSON.stringify({ displayName: 'Save' }), false);
+  writeText(path.join(vendor, 'package.json'), JSON.stringify({ publisher: 'MS-CEINTL', name: 'vscode-language-pack-ko', version: '1.2.3' }), false);
+  writeText(path.join(vendor, 'translations', 'main.i18n.json'), JSON.stringify({ contents: { 'mod/a': { k1: '안녕 {0}', k2: '저장하면안됨 {9}' } } }), false);
+  writeText(path.join(vendor, 'translations', 'extensions', 'vscode.git.i18n.json'), '{}', false);
+  writeText(dict, JSON.stringify({ byEnglish: { Save: '저장', 'Only English': '영어만' } }), false);
+  writeText(path.join(appdata, 'Cursor', 'molten', 'prefs.json'), '{\n  "zoom": 1\n}\n', false);
+  writeText(path.join(home, '.cursor', 'argv.json'), '// keep\n{\n\t"enable-crash-reporter": true\n}\n', false);
+
+  const opt = {
+    root: path.join(root, 'install'),
+    home,
+    appdata,
+    vendor,
+    dict,
+    backup,
+    allowRunning: true,
+  };
+  if (safeKo('Hello {0}', '안녕') !== null) fail('자리표시자 검사가 실패해야 합니다.');
+  if (safeKo('A $(icon)', '가') !== null) fail('아이콘 검사가 실패해야 합니다.');
+  apply(opt);
+  const messages = loadJson(pathsOf(opt).messages);
+  if (JSON.stringify(messages) !== JSON.stringify(['안녕 {0}', '저장', '영어만'])) {
+    fail('번역 결과가 다릅니다: ' + JSON.stringify(messages));
+  }
+  const prefs = readText(pathsOf(opt).prefs).text;
+  if (readStringField(prefs, 'language') !== 'ko' || !prefs.includes('"zoom": 1')) fail('설정 병합 실패');
+  const argvText = readText(pathsOf(opt).argv).text;
+  if (readStringField(argvText, 'locale') !== 'ko' || !argvText.includes('// keep')) fail('argv 병합 실패');
+  if (!fs.existsSync(path.join(app, 'extensions', 'cursor-always-local', 'package.nls.ko.json'))) fail('확장 한글 파일 없음');
+  apply(opt);
+  if (JSON.stringify(loadJson(pathsOf(opt).messages)) !== JSON.stringify(messages)) fail('재적용 결과가 달라졌습니다.');
+  restore(opt);
+  if (JSON.stringify(loadJson(pathsOf(opt).messages)) !== JSON.stringify(original)) fail('복원 실패');
+  const prefsAfter = readText(pathsOf(opt).prefs).text;
+  if (prefsAfter.includes('language') || !prefsAfter.includes('"zoom": 1')) fail('설정 복원 실패: ' + prefsAfter);
+  const argvAfter = readText(pathsOf(opt).argv).text;
+  if (argvAfter.includes('locale') || !argvAfter.includes('// keep')) fail('argv 복원 실패: ' + argvAfter);
+  if (fs.existsSync(path.join(home, '.cursor', 'extensions', 'MS-CEINTL.vscode-language-pack-ko-1.2.3'))) fail('언어팩 폴더가 남았습니다.');
+  if (fs.existsSync(path.join(app, 'extensions', 'cursor-always-local', 'package.nls.ko.json'))) fail('확장 한글 파일이 남았습니다.');
+  fs.rmSync(root, { recursive: true, force: true });
+  console.log('self-check ok');
+}
+
+function help() {
+  console.log('사용: node patch.js apply | restore | report | self-check');
+}
+
+function main() {
+  const opt = parseArgs(process.argv);
+  try {
+    if (opt.cmd === 'apply') apply(opt);
+    else if (opt.cmd === 'restore') restore(opt);
+    else if (opt.cmd === 'report') report(opt);
+    else if (opt.cmd === 'self-check') selfCheck();
+    else help();
+  } catch (error) {
+    if (!process.exitCode) process.exitCode = 1;
+    if (process.env.CURSOR_KO_DEBUG) console.error(error.stack);
+    else if (error.message) console.error(error.message);
+  }
+}
+
+if (require.main === module) main();
+
+module.exports = { safeKo, translateMessages, setStringField, removeStringField, setLocale, removeLocale };
