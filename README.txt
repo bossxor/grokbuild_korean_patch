@@ -1,8 +1,10 @@
 Cursor 한글 패치
 ================
 
-Cursor를 종료한 뒤 01_한글패치\apply_korean_patch.bat 을 실행합니다.
-되돌릴 때는 restore_english_original.bat 을 실행합니다.
+Windows에서 ZIP을 받았다면 먼저 폴더 전체를 압축 해제하고 Cursor를 종료하세요.
+이 README.txt가 있는 폴더에서 다음 파일을 실행합니다. 두 폴더의 위치는 그대로 두세요.
+  한국어 적용: 01_한글패치\apply_korean_patch.bat
+  영어로 복원: 01_한글패치\restore_english_original.bat
 
 이 패치가 하는 일
 ----------------
