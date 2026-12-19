@@ -98,6 +98,92 @@ function parseArgs(argv) {
   return out;
 }
 
+
+function checksumOf(buf) {
+  return crypto.createHash('sha256').update(buf).digest('base64').replace(/=+$/, '');
+}
+
+function usageTargets(p) {
+  return [
+    {
+      file: path.join(p.app, 'out', 'vs', 'workbench', 'workbench.glass.main.js'),
+      backup: path.join(p.usageBackup, 'workbench.glass.main.js'),
+      usageFrom: 'this.setPlanUsageData(l)',
+      usageTo: '(globalThis.__grokUsageBar&&globalThis.__grokUsageBar.usage(l),this.setPlanUsageData(l))',
+      planFrom: 'this.setPlanInfoData({planName:i.planInfo.planName,',
+      planTo: 'this.setPlanInfoData((d=>globalThis.__grokUsageBar?globalThis.__grokUsageBar.plan(d):d)({planName:i.planInfo.planName,',
+      planEndFrom: 'isMerged:i.isMerged})',
+      planEndTo: 'isMerged:i.isMerged}))',
+    },
+    {
+      file: path.join(p.app, 'out', 'vs', 'workbench', 'workbench.desktop.main.js'),
+      backup: path.join(p.usageBackup, 'workbench.desktop.main.js'),
+      checksumKey: 'vs/workbench/workbench.desktop.main.js',
+      usageFrom: 'this.setPlanUsageData(c)',
+      usageTo: '(globalThis.__grokUsageBar&&globalThis.__grokUsageBar.usage(c),this.setPlanUsageData(c))',
+      planFrom: 'this.setPlanInfoData({planName:n.planInfo.planName,',
+      planTo: 'this.setPlanInfoData((d=>globalThis.__grokUsageBar?globalThis.__grokUsageBar.plan(d):d)({planName:n.planInfo.planName,',
+      planEndFrom: 'isMerged:n.isMerged})',
+      planEndTo: 'isMerged:n.isMerged}))',
+    },
+  ];
+}
+
+function patchUsageBundle(text, target, boot) {
+  if (text.includes('__grokUsageBarInstalled')) return text;
+  for (const [from, to] of [[target.usageFrom, target.usageTo], [target.planFrom, target.planTo], [target.planEndFrom, target.planEndTo]]) {
+    if (!text.includes(from)) fail('사용량 표시를 넣을 위치를 찾지 못했습니다: ' + from);
+    text = text.replace(from, to);
+  }
+  const serviceFrom = 'this.refreshInterval=300*1e3,this.retryInterval';
+  if (!text.includes(serviceFrom)) fail('사용량 서비스 위치를 찾지 못했습니다.');
+  text = text.replace(serviceFrom, 'this.refreshInterval=300*1e3,globalThis.__grokUsageService=this,this.retryInterval');
+  return text + '\n' + boot;
+}
+
+function applyUsageBar(p) {
+  const bootPath = path.join(__dirname, 'usage-bar-boot.js');
+  const targets = usageTargets(p).filter((target) => fs.existsSync(target.file));
+  if (!targets.length) return;
+  if (!fs.existsSync(bootPath)) fail('usage-bar-boot.js가 없습니다.');
+  const boot = fs.readFileSync(bootPath, 'utf8');
+  fs.mkdirSync(p.usageBackup, { recursive: true });
+  for (const target of targets) {
+    const current = fs.readFileSync(target.file);
+    const patchedAlready = current.toString('utf8').includes('__grokUsageBarInstalled');
+    if (!fs.existsSync(target.backup) || !patchedAlready) fs.copyFileSync(target.file, target.backup);
+    const original = fs.readFileSync(target.backup, 'utf8');
+    const next = patchUsageBundle(original, target, boot);
+    writeAtomic(target.file, Buffer.from(next, 'utf8'));
+  }
+  const product = loadJson(p.product);
+  if (product.checksums && product.checksums['vs/workbench/workbench.desktop.main.js']) {
+    const desktop = path.join(p.app, 'out', 'vs', 'workbench', 'workbench.desktop.main.js');
+    if (fs.existsSync(desktop)) {
+      product.checksums['vs/workbench/workbench.desktop.main.js'] = checksumOf(fs.readFileSync(desktop));
+      writeText(p.product, JSON.stringify(product, null, '\t') + '\n', false);
+    }
+  }
+}
+
+function restoreUsageBar(p) {
+  for (const target of usageTargets(p)) {
+    if (fs.existsSync(target.backup) && fs.existsSync(path.dirname(target.file))) {
+      fs.copyFileSync(target.backup, target.file);
+    }
+  }
+  const productBackup = path.join(p.usageBackup, 'product.json');
+  if (fs.existsSync(productBackup)) fs.copyFileSync(productBackup, p.product);
+  else if (fs.existsSync(p.product)) {
+    const product = loadJson(p.product);
+    const desktop = path.join(p.app, 'out', 'vs', 'workbench', 'workbench.desktop.main.js');
+    if (product.checksums && fs.existsSync(desktop)) {
+      product.checksums['vs/workbench/workbench.desktop.main.js'] = checksumOf(fs.readFileSync(desktop));
+      writeText(p.product, JSON.stringify(product, null, '\t') + '\n', false);
+    }
+  }
+}
+
 function pathsOf(opt) {
   const app = path.join(opt.root, 'resources', 'app');
   return {
@@ -114,6 +200,7 @@ function pathsOf(opt) {
     clp: path.join(opt.appdata, 'Cursor', 'clp'),
     state: path.join(opt.backup, 'state.json'),
     messagesBackup: path.join(opt.backup, 'nls.messages.json'),
+    usageBackup: path.join(opt.backup, 'usage'),
   };
 }
 
@@ -413,6 +500,11 @@ function apply(opt) {
     state.argvCreated = true;
   }
 
+  if (fs.existsSync(p.product) && !fs.existsSync(path.join(p.usageBackup, "product.json"))) {
+    fs.mkdirSync(p.usageBackup, { recursive: true });
+    fs.copyFileSync(p.product, path.join(p.usageBackup, "product.json"));
+  }
+  applyUsageBar(p);
   installLanguagePack(opt, p, pack, state);
   writeExtensionOverlays(p, pack, dict, state);
   clearLanguageCache(p);
@@ -421,7 +513,7 @@ function apply(opt) {
   const s = translated.stats;
   console.log(`Cursor ${product.version} 한글 패치를 적용했습니다.`);
   console.log(`워크벤치 문장 ${s.pack + s.dict + s.reuse + s.english}개: 언어팩 ${s.pack}, 사전 ${s.dict}, 동일문장 ${s.reuse}, 영어 유지 ${s.english}`);
-  console.log('Grok Build 언어를 한국어로 바꿨습니다. Cursor를 다시 실행하세요.');
+  console.log('Grok Build 언어를 한국어로 바꿨습니다. 상단에 플랜, 사용량, 초기화 시각을 표시합니다. Cursor를 다시 실행하세요.');
 }
 
 function restore(opt) {
@@ -442,6 +534,7 @@ function restore(opt) {
       console.log('nls.messages.json이 패치 이후 바뀌었습니다. 그 파일은 되돌리지 않습니다.');
     }
   }
+  restoreUsageBar(p);
   removeExtensionOverlays(p, state);
   if (fs.existsSync(p.prefs)) {
     const prefs = readText(p.prefs);
