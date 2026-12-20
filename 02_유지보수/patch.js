@@ -184,6 +184,77 @@ function restoreUsageBar(p) {
   }
 }
 
+
+function glassUnsafe(text, key) {
+  const lit = JSON.stringify(key);
+  return text.includes('===' + lit) || text.includes('!==' + lit) || text.includes('==' + lit) || text.includes('!=' + lit) || text.includes('case' + lit) || text.includes('getData(' + lit) || text.includes('setData(' + lit);
+}
+function updateDesktopChecksum(p) {
+  if (!fs.existsSync(p.product)) return;
+  const product = loadJson(p.product);
+  const desktop = path.join(p.app, 'out', 'vs', 'workbench', 'workbench.desktop.main.js');
+  if (product.checksums && product.checksums['vs/workbench/workbench.desktop.main.js'] && fs.existsSync(desktop)) {
+    product.checksums['vs/workbench/workbench.desktop.main.js'] = checksumOf(fs.readFileSync(desktop));
+    writeText(p.product, JSON.stringify(product, null, '\t') + '\n', false);
+  }
+}
+function applyGlassKorean(p) {
+  const mapPath = path.join(__dirname, 'i18n', 'glass-ko.json');
+  if (!fs.existsSync(mapPath)) return;
+  const map = loadJson(mapPath);
+  const files = [
+    path.join(p.app, 'out', 'vs', 'workbench', 'workbench.glass.main.js'),
+    path.join(p.app, 'out', 'vs', 'workbench', 'workbench.desktop.main.js'),
+  ].filter((file) => fs.existsSync(file));
+  if (!files.length) return;
+  const keys = Object.keys(map).sort((a, b) => b.length - a.length);
+  const extras = [
+    ['label:"Search"', 'label:"검색"'],
+    ['placeholder:"Search"', 'placeholder:"검색"'],
+    ['"aria-label":"Search"', '"aria-label":"검색"'],
+    ['title:"Search"', 'title:"검색"'],
+    ['No commit scored', '채점된 커밋 없음'],
+    ['No commit has been scored yet', '아직 채점된 커밋이 없습니다'],
+    ['Tab Stats:', '탭 통계:'],
+    ['Agent Stats:', '에이전트 통계:'],
+  ];
+  for (const file of files) {
+    let text = fs.readFileSync(file, 'utf8');
+    for (const key of keys) {
+      if (key === 'Search' || key === 'SSH' || key === 'WSL' || key === 'is' || (key.length < 10 && !key.includes(' ') && !['Automations','Customize','Loading…','Copying…','Moving…','Search…'].includes(key)) || glassUnsafe(text, key)) continue;
+      const from = JSON.stringify(key);
+      const to = JSON.stringify(map[key]);
+      if (from !== to && text.includes(from)) text = text.split(from).join(to);
+    }
+    for (const [from, to] of extras) text = text.split(from).join(to);
+    fs.writeFileSync(file, text);
+  }
+  updateDesktopChecksum(p);
+}
+function moltenKoPath(p) {
+  return path.join(p.app, 'molten', 'dist', 'renderer', 'i18n-locales', 'ko.json');
+}
+function applyMoltenKorean(p) {
+  const overlayPath = path.join(__dirname, 'i18n', 'molten-ko-overlay.json');
+  const koPath = moltenKoPath(p);
+  if (!fs.existsSync(overlayPath) || !fs.existsSync(koPath)) return;
+  fs.mkdirSync(p.usageBackup, { recursive: true });
+  const backup = path.join(p.usageBackup, 'molten-ko.json');
+  const current = loadJson(koPath);
+  if (!fs.existsSync(backup) || !Object.prototype.hasOwnProperty.call(current, 'New Agent')) {
+    if (!Object.prototype.hasOwnProperty.call(current, 'New Agent')) fs.copyFileSync(koPath, backup);
+    else if (!fs.existsSync(backup)) fs.copyFileSync(koPath, backup);
+  }
+  const base = fs.existsSync(backup) ? loadJson(backup) : current;
+  const overlay = loadJson(overlayPath);
+  const next = Object.assign({}, base, overlay);
+  writeText(koPath, JSON.stringify(next), false);
+}
+function restoreMoltenKorean(p) {
+  const backup = path.join(p.usageBackup, 'molten-ko.json');
+  const koPath = moltenKoPath(p);
+  if (fs.existsSync(backup) && fs.existsSync(path.dirname(koPath))) fs.copyFileSync(backup, koPath);
+}
 function pathsOf(opt) {
   const app = path.join(opt.root, 'resources', 'app');
   return {
@@ -505,6 +576,8 @@ function apply(opt) {
     fs.copyFileSync(p.product, path.join(p.usageBackup, "product.json"));
   }
   applyUsageBar(p);
+  applyGlassKorean(p);
+  applyMoltenKorean(p);
   installLanguagePack(opt, p, pack, state);
   writeExtensionOverlays(p, pack, dict, state);
   clearLanguageCache(p);
@@ -535,6 +608,7 @@ function restore(opt) {
     }
   }
   restoreUsageBar(p);
+  restoreMoltenKorean(p);
   removeExtensionOverlays(p, state);
   if (fs.existsSync(p.prefs)) {
     const prefs = readText(p.prefs);
