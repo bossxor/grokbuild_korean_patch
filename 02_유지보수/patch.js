@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { execSync } = require('child_process');
+const { execSync, execFileSync } = require('child_process');
 
 const KIT = path.join(__dirname, '..');
 const DEFAULT_VENDOR = path.join(__dirname, 'vendor', 'language-pack');
@@ -108,60 +108,84 @@ function usageTargets(p) {
     {
       file: path.join(p.app, 'out', 'vs', 'workbench', 'workbench.glass.main.js'),
       backup: path.join(p.usageBackup, 'workbench.glass.main.js'),
-      usageFrom: 'this.setPlanUsageData(l)',
-      usageTo: '(globalThis.__grokUsageBar&&globalThis.__grokUsageBar.usage(l),this.setPlanUsageData(l))',
-      planFrom: 'this.setPlanInfoData({planName:i.planInfo.planName,',
-      planTo: 'this.setPlanInfoData((d=>globalThis.__grokUsageBar?globalThis.__grokUsageBar.plan(d):d)({planName:i.planInfo.planName,',
-      planEndFrom: 'isMerged:i.isMerged})',
-      planEndTo: 'isMerged:i.isMerged}))',
     },
     {
       file: path.join(p.app, 'out', 'vs', 'workbench', 'workbench.desktop.main.js'),
       backup: path.join(p.usageBackup, 'workbench.desktop.main.js'),
       checksumKey: 'vs/workbench/workbench.desktop.main.js',
-      usageFrom: 'this.setPlanUsageData(c)',
-      usageTo: '(globalThis.__grokUsageBar&&globalThis.__grokUsageBar.usage(c),this.setPlanUsageData(c))',
-      planFrom: 'this.setPlanInfoData({planName:n.planInfo.planName,',
-      planTo: 'this.setPlanInfoData((d=>globalThis.__grokUsageBar?globalThis.__grokUsageBar.plan(d):d)({planName:n.planInfo.planName,',
-      planEndFrom: 'isMerged:n.isMerged})',
-      planEndTo: 'isMerged:n.isMerged}))',
     },
   ];
 }
 
-function patchUsageBundle(text, target, boot) {
-  if (text.includes('__grokUsageBarInstalled')) return text;
-  for (const [from, to] of [[target.usageFrom, target.usageTo], [target.planFrom, target.planTo], [target.planEndFrom, target.planEndTo]]) {
-    if (!text.includes(from)) fail('사용량 표시를 넣을 위치를 찾지 못했습니다: ' + from);
-    text = text.replace(from, to);
+function checkJsSyntax(file) {
+  execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
+}
+
+function patchUsageBundle(text, boot) {
+  if (text.includes('__grokUsageBarInstalled')) return { ok: true, text };
+
+  const usageRe = /this\.setPlanUsageData\(([A-Za-z_$][\w$]*)\)/;
+  if (!usageRe.test(text)) {
+    return { ok: false, reason: 'setPlanUsageData 위치를 찾지 못했습니다.' };
   }
-  const serviceFrom = 'this.refreshInterval=300*1e3,this.retryInterval';
-  if (!text.includes(serviceFrom)) fail('사용량 서비스 위치를 찾지 못했습니다.');
-  text = text.replace(serviceFrom, 'this.refreshInterval=300*1e3,globalThis.__grokUsageService=this,this.retryInterval');
-  return text + '\n' + boot;
+  text = text.replace(usageRe, (_, v) => `(globalThis.__grokUsageBar&&globalThis.__grokUsageBar.usage(${v}),this.setPlanUsageData(${v}))`);
+
+  const planRe = /this\.setPlanInfoData\(\{planName:([A-Za-z_$][\w$]*)\.planInfo\.planName,([\s\S]{0,1200}?)isMerged:\1\.isMerged\}\)/;
+  if (!planRe.test(text)) {
+    return { ok: false, reason: 'setPlanInfoData 위치를 찾지 못했습니다.' };
+  }
+  text = text.replace(planRe, (_, v, mid) => `this.setPlanInfoData((d=>globalThis.__grokUsageBar?globalThis.__grokUsageBar.plan(d):d)({planName:${v}.planInfo.planName,${mid}isMerged:${v}.isMerged}))`);
+
+  const serviceRe = /this\.refreshInterval=300\*1e3,this\.retryInterval/;
+  if (!serviceRe.test(text)) {
+    return { ok: false, reason: '사용량 서비스 위치를 찾지 못했습니다.' };
+  }
+  text = text.replace(serviceRe, 'this.refreshInterval=300*1e3,globalThis.__grokUsageService=this,this.retryInterval');
+
+  return { ok: true, text: text + '\n' + boot };
 }
 
 function applyUsageBar(p) {
   const bootPath = path.join(__dirname, 'usage-bar-boot.js');
   const targets = usageTargets(p).filter((target) => fs.existsSync(target.file));
   if (!targets.length) return;
-  if (!fs.existsSync(bootPath)) fail('usage-bar-boot.js가 없습니다.');
+  if (!fs.existsSync(bootPath)) {
+    console.warn('경고: usage-bar-boot.js가 없어 사용량 바 패치를 건너뜁니다.');
+    return;
+  }
   const boot = fs.readFileSync(bootPath, 'utf8');
   fs.mkdirSync(p.usageBackup, { recursive: true });
+  let desktopUpdated = false;
   for (const target of targets) {
+    const name = path.basename(target.file);
     const current = fs.readFileSync(target.file);
     const patchedAlready = current.toString('utf8').includes('__grokUsageBarInstalled');
     if (!fs.existsSync(target.backup) || !patchedAlready) fs.copyFileSync(target.file, target.backup);
     const original = fs.readFileSync(target.backup, 'utf8');
-    const next = patchUsageBundle(original, target, boot);
-    writeAtomic(target.file, Buffer.from(next, 'utf8'));
+    const result = patchUsageBundle(original, boot);
+    if (!result.ok) {
+      console.warn(`경고: ${name} 사용량 바 패치 건너뜀 (${result.reason})`);
+      continue;
+    }
+    const tmp = target.file.replace(/\.js$/, '.usage-check.js');
+    try {
+      fs.writeFileSync(tmp, Buffer.from(result.text, 'utf8'));
+      checkJsSyntax(tmp);
+      fs.renameSync(tmp, target.file);
+      if (target.checksumKey) desktopUpdated = true;
+    } catch (err) {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) {}
+      console.warn(`경고: ${name} 구문 검증 실패로 원본 유지 (${err.message.split('\n')[0]})`);
+    }
   }
-  const product = loadJson(p.product);
-  if (product.checksums && product.checksums['vs/workbench/workbench.desktop.main.js']) {
-    const desktop = path.join(p.app, 'out', 'vs', 'workbench', 'workbench.desktop.main.js');
-    if (fs.existsSync(desktop)) {
-      product.checksums['vs/workbench/workbench.desktop.main.js'] = checksumOf(fs.readFileSync(desktop));
-      writeText(p.product, JSON.stringify(product, null, '\t') + '\n', false);
+  if (desktopUpdated) {
+    const product = loadJson(p.product);
+    if (product.checksums && product.checksums['vs/workbench/workbench.desktop.main.js']) {
+      const desktop = path.join(p.app, 'out', 'vs', 'workbench', 'workbench.desktop.main.js');
+      if (fs.existsSync(desktop)) {
+        product.checksums['vs/workbench/workbench.desktop.main.js'] = checksumOf(fs.readFileSync(desktop));
+        writeText(p.product, JSON.stringify(product, null, '\t') + '\n', false);
+      }
     }
   }
 }
