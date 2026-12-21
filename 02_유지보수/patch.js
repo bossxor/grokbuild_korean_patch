@@ -762,6 +762,10 @@ function main() {
     if (!process.exitCode) process.exitCode = 1;
     if (process.env.CURSOR_KO_DEBUG) console.error(error.stack);
     else if (error.message) console.error(error.message);
+    if (error && (error.code === 'EPERM' || error.code === 'EACCES')) {
+      console.error('\n[안내] Cursor 설치 폴더(out)에 쓰기가 차단되었습니다. Cursor를 완전히 종료하고,');
+      console.error('V3(안랩) 등 백신의 실시간 보호/행위 차단을 잠시 끄거나 Cursor 설치 폴더를 예외 등록한 뒤 다시 실행하세요.');
+    }
   }
 }
 
