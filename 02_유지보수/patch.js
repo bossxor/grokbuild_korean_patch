@@ -613,6 +613,22 @@ function apply(opt) {
   console.log('Grok Build 언어를 한국어로 바꿨습니다. 상단에 플랜, 사용량, 초기화 시각을 표시합니다. Cursor를 다시 실행하세요.');
 }
 
+// 로그온 시 예약 작업이 호출: Cursor 업데이트로 패치가 풀렸을 때만 다시 적용한다.
+function autoApply(opt) {
+  const p = pathsOf(opt);
+  const state = readState(p.state);
+  if (!state) { console.log('적용 기록이 없어 자동 재적용을 건너뜁니다.'); return; }
+  if (cursorRunning()) { console.log('Cursor가 실행 중이라 자동 재적용을 건너뜁니다.'); return; }
+  const product = loadJson(p.product);
+  const currentSha = fs.existsSync(p.messages) ? sha256(fs.readFileSync(p.messages)) : '';
+  if (currentSha === state.patchedSha && product.version === state.productVersion) {
+    console.log('패치가 그대로 유지되어 있습니다. 변경 없음.');
+    return;
+  }
+  console.log('Cursor 업데이트를 감지했습니다. 한글 패치를 다시 적용합니다.');
+  apply(opt);
+}
+
 function restore(opt) {
   if (!opt.allowRunning && cursorRunning()) {
     fail('Cursor가 실행 중입니다. 트레이까지 종료한 뒤 다시 실행하세요.');
@@ -747,13 +763,14 @@ function selfCheck() {
 }
 
 function help() {
-  console.log('사용: node patch.js apply | restore | report | self-check');
+  console.log('사용: node patch.js apply | auto | restore | report | self-check');
 }
 
 function main() {
   const opt = parseArgs(process.argv);
   try {
     if (opt.cmd === 'apply') apply(opt);
+    else if (opt.cmd === 'auto') autoApply(opt);
     else if (opt.cmd === 'restore') restore(opt);
     else if (opt.cmd === 'report') report(opt);
     else if (opt.cmd === 'self-check') selfCheck();
