@@ -28,7 +28,7 @@
   }
   const COLOR = {
     good: '#22c55e', warn: '#f59e0b', bad: '#ef4444',
-    auto: '#60a5fa', api: '#fb923c', total: '#a78bfa', mute: 'rgba(160,160,160,.95)',
+    auto: '#a5d8ff', api: '#e0c3ff', total: '#a78bfa', mute: 'rgba(160,160,160,.95)',
   };
   const FONT = '"Malgun Gothic","맑은 고딕",sans-serif';
   function toNum(value) {
@@ -106,20 +106,44 @@
     return bar;
   }
   // ---- 마우스 오버 툴팁 (타이틀바 overflow에 잘리지 않도록 body에 붙임)
+  let tipPill = null;
   function hideTip() {
+    tipPill = null;
     const tip = document.getElementById('grok-usage-tip');
-    if (tip) tip.style.display = 'none';
+    if (!tip || tip.style.display === 'none') return;
+    try { if (tip.hidePopover) tip.hidePopover(); } catch (_) {}
+    tip.style.display = 'none';
+  }
+  // Cursor가 mouseover를 가로채거나 다른 요소가 덮어도 동작하도록, 창 전체의 포인터 좌표로 알약을 찾는다.
+  function trackPointer(e) {
+    const bar = document.getElementById('grok-usage-bar');
+    if (!bar) return;
+    let hit = null;
+    if (e.clientY <= 60) {
+      for (const pill of bar.querySelectorAll('[data-tip]')) {
+        const r = pill.getBoundingClientRect();
+        if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) { hit = pill; break; }
+      }
+    }
+    if (hit === tipPill) return;
+    if (hit && !document.getElementById('grok-usage-menu')) {
+      tipPill = hit;
+      showTip(hit, hit.getAttribute('data-tip').split('\n'));
+    } else hideTip();
   }
   function showTip(anchor, lines) {
     let tip = document.getElementById('grok-usage-tip');
     if (!tip) {
       tip = document.createElement('div');
       tip.id = 'grok-usage-tip';
-      tip.style.cssText = `position:fixed;z-index:2147483647;max-width:320px;padding:8px 12px;border-radius:6px;font:12px/1.6 ${FONT};white-space:pre-line;pointer-events:none;background:var(--vscode-editorHoverWidget-background,#252526);color:var(--vscode-editorHoverWidget-foreground,#e5e5e5);border:1px solid var(--vscode-editorHoverWidget-border,#454545);box-shadow:0 4px 14px rgba(0,0,0,.35);`;
+      tip.setAttribute('role', 'tooltip');
+      tip.setAttribute('popover', 'manual');
+      tip.style.cssText = `position:fixed;inset:auto;margin:0;z-index:2147483647;max-width:320px;padding:8px 12px;border-radius:6px;font:12px/1.6 ${FONT};white-space:pre-line;pointer-events:none;background:var(--vscode-editorHoverWidget-background,#252526);color:var(--vscode-editorHoverWidget-foreground,#e5e5e5);border:1px solid var(--vscode-editorHoverWidget-border,#454545);box-shadow:0 4px 14px rgba(0,0,0,.35);`;
       document.body.appendChild(tip);
     }
     tip.textContent = lines.join('\n');
     tip.style.display = 'block';
+    try { if (tip.showPopover && !tip.matches(':popover-open')) tip.showPopover(); } catch (_) {}
     const r = anchor.getBoundingClientRect();
     const w = tip.offsetWidth;
     tip.style.top = r.bottom + 6 + 'px';
@@ -131,22 +155,25 @@
     s.textContent = text;
     return s;
   }
-  function makePill(color, children, tipLines) {
+  function makePill(color, children, tipLines, css) {
     const pill = document.createElement('div');
-    pill.style.cssText = `display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 9px;border-radius:10px;background:rgba(128,128,128,.14);border:1px solid ${color}55;`;
+    pill.className = 'grok-usage-pill';
+    pill.style.cssText = css || `display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 10px;border-radius:10px;background:${color}24;border:1px solid ${color}99;-webkit-app-region:no-drag;`;
     children.forEach((c) => pill.appendChild(c));
-    if (tipLines) {
-      pill.addEventListener('mouseenter', () => showTip(pill, tipLines));
-      pill.addEventListener('mouseleave', hideTip);
-    }
+    if (tipLines) pill.setAttribute('data-tip', tipLines.join('\n'));
     return pill;
+  }
+  // 단계색(초록/주황/빨강)과 겹치지 않는 하늘색/연보라. 밝은 테마에서는 진한 색으로 바꾼다.
+  function labelColor(model) {
+    if (!document.querySelector('.monaco-workbench.vs')) return model.color;
+    return model.key === 'api' ? '#7048e8' : '#1971c2';
   }
   function modelPill(model, width) {
     const remain = Math.max(0, Math.min(100, 100 - model.used));
     const rc = remainColor(remain);
     const narrow = width < 1000;
     const kids = [
-      span(`color:${model.color};font-weight:700;`, narrow ? model.short : model.label),
+      span(`color:${labelColor(model)};font-weight:700;`, narrow ? model.short : model.label),
       span(`color:${rc};font-weight:700;`, prefs.mode === 'used' ? `사용 ${Math.round(model.used)}%` : `${Math.round(remain)}%`),
     ];
     if (width >= 860 && state.resetsAt) {
@@ -160,12 +187,18 @@
     tip.push('', '클릭: 즉시 새로고침 · 우클릭: 표시 설정');
     return makePill(rc, kids, tip);
   }
+  let lastSignature = '';
   function render() {
     if (!document.body) return;
     const bar = ensureBar();
     if (!bar) return;
-    hideTip();
     const width = window.innerWidth || 1280;
+    bar.style.opacity = state.refreshing ? '0.65' : '1';
+    // 내용이 같으면 다시 그리지 않는다 (툴팁이 꺼지지 않고 불필요한 작업도 없음)
+    const signature = JSON.stringify([state, prefs, width, resetText(state.resetsAt, false), bar.childElementCount > 0], (k, v) => (k === 'refreshing' || k === 'lastManualRefresh' ? undefined : v));
+    if (signature === lastSignature) return;
+    lastSignature = signature;
+    hideTip();
     const models = [];
     if (state.autoPercent !== null) models.push({ key: 'auto', label: '커서 모델', short: '커서', color: COLOR.auto, used: state.autoPercent, usd: state.autoUsed });
     if (state.apiPercent !== null) models.push({ key: 'api', label: '그외 모델', short: '그외', color: COLOR.api, used: state.apiPercent, usd: state.apiUsed });
@@ -173,14 +206,18 @@
     bar.textContent = '';
     const shown = models.filter((m) => !(m.key === 'auto' && prefs.hideAuto) && !(m.key === 'api' && prefs.hideApi));
     if (state.planName && width >= 760 && !prefs.hidePlan) {
-      bar.appendChild(makePill(COLOR.mute, [span(`color:${COLOR.mute};font-weight:600;`, state.planName)], null));
+      const planTip = [`[플랜] ${state.planName}`];
+      if (state.resetsAt) planTip.push(`• 초기화: ${resetText(state.resetsAt, false)}`);
+      if (state.totalUsed !== null && state.limit) planTip.push(`• 총 사용: $${state.totalUsed.toFixed(2)} / $${state.limit.toFixed(2)}`);
+      planTip.push('', '클릭: 즉시 새로고침 · 우클릭: 표시 설정');
+      bar.appendChild(makePill('#8b5cf6', [span('color:#fff;font-weight:800;letter-spacing:.02em;', '★ ' + state.planName)], planTip,
+        'display:inline-flex;align-items:center;height:20px;padding:0 11px;border-radius:10px;background:linear-gradient(135deg,#8b5cf6,#6366f1);border:1px solid #a78bfa;box-shadow:0 0 6px rgba(139,92,246,.45);-webkit-app-region:no-drag;'));
     }
     if (!models.length) {
       bar.appendChild(makePill(COLOR.mute, [span(`color:${COLOR.mute};`, '사용량 확인 중')], null));
     } else {
       shown.forEach((m) => bar.appendChild(modelPill(m, width)));
     }
-    bar.style.opacity = state.refreshing ? '0.65' : '1';
     checkAlerts(models);
   }
   // ---- 한도 임박 알림 (사이클당 모델별 1회)
@@ -299,6 +336,9 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
   else start();
   window.addEventListener('resize', render);
-  setInterval(() => { pull(); render(); }, 30000);
-  setInterval(() => { pull(); ensureBar(); }, 1000);
+  window.addEventListener('pointermove', trackPointer, true);
+  window.addEventListener('mousemove', trackPointer, true);
+  document.addEventListener('mouseleave', hideTip);
+  window.addEventListener('blur', hideTip);
+  setInterval(() => { pull(); render(); }, 1000);
 })();

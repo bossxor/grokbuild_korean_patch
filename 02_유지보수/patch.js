@@ -209,9 +209,27 @@ function restoreUsageBar(p) {
 }
 
 
-function glassUnsafe(text, key) {
-  const lit = JSON.stringify(key);
-  return text.includes('===' + lit) || text.includes('!==' + lit) || text.includes('==' + lit) || text.includes('!=' + lit) || text.includes('case' + lit) || text.includes('getData(' + lit) || text.includes('setData(' + lit);
+const GLASS_SHORT_OK = ['Automations', 'Customize', 'Loading…', 'Copying…', 'Moving…', 'Search…'];
+const GLASS_SKIP = ['Search', 'SSH', 'WSL', 'is'];
+// 비교식이나 case에 쓰인 문자열은 번역하면 동작이 깨지므로 그 키는 통째로 건너뛴다.
+const GLASS_UNSAFE_BEFORE = /(?:[=!]=|case|[gs]etData\()$/;
+
+// 번들이 30~40MB라 키마다 전체를 훑으면 파일당 2분이 걸린다. 정규식 하나로 두 번만 훑는다.
+function translateGlass(text, map) {
+  const pairs = new Map();
+  for (const key of Object.keys(map)) {
+    if (GLASS_SKIP.includes(key)) continue;
+    if (key.length < 10 && !key.includes(' ') && !GLASS_SHORT_OK.includes(key)) continue;
+    pairs.set(JSON.stringify(key), JSON.stringify(map[key]));
+  }
+  if (!pairs.size) return text;
+  const bodies = [...pairs.keys()].map((lit) => lit.slice(1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const pattern = new RegExp('"(?:' + bodies.join('|') + ')', 'g');
+  const unsafe = new Set();
+  for (const m of text.matchAll(pattern)) {
+    if (GLASS_UNSAFE_BEFORE.test(text.slice(Math.max(0, m.index - 8), m.index))) unsafe.add(m[0]);
+  }
+  return text.replace(pattern, (lit) => (unsafe.has(lit) ? lit : pairs.get(lit)));
 }
 function updateDesktopChecksum(p) {
   if (!fs.existsSync(p.product)) return;
@@ -231,7 +249,6 @@ function applyGlassKorean(p) {
     path.join(p.app, 'out', 'vs', 'workbench', 'workbench.desktop.main.js'),
   ].filter((file) => fs.existsSync(file));
   if (!files.length) return;
-  const keys = Object.keys(map).sort((a, b) => b.length - a.length);
   const extras = [
     ['label:"Search"', 'label:"검색"'],
     ['placeholder:"Search"', 'placeholder:"검색"'],
@@ -244,12 +261,7 @@ function applyGlassKorean(p) {
   ];
   for (const file of files) {
     let text = fs.readFileSync(file, 'utf8');
-    for (const key of keys) {
-      if (key === 'Search' || key === 'SSH' || key === 'WSL' || key === 'is' || (key.length < 10 && !key.includes(' ') && !['Automations','Customize','Loading…','Copying…','Moving…','Search…'].includes(key)) || glassUnsafe(text, key)) continue;
-      const from = JSON.stringify(key);
-      const to = JSON.stringify(map[key]);
-      if (from !== to && text.includes(from)) text = text.split(from).join(to);
-    }
+    text = translateGlass(text, map);
     for (const [from, to] of extras) text = text.split(from).join(to);
     fs.writeFileSync(file, text);
   }
@@ -788,4 +800,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { safeKo, translateMessages, setStringField, removeStringField, setLocale, removeLocale };
+module.exports = { translateGlass, patchUsageBundle, safeKo, translateMessages, setStringField, removeStringField, setLocale, removeLocale };
