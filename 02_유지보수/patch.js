@@ -522,6 +522,33 @@ function removeExtensionOverlays(p, state) {
   }
 }
 
+function looksTranslated(messages) {
+  const texts = messages.filter((text) => typeof text === 'string');
+  return texts.length > 0 && texts.filter((text) => /[가-힣]/.test(text)).length / texts.length > 0.1;
+}
+
+function hasUsageBar(file) {
+  return fs.existsSync(file) && fs.readFileSync(file).includes('__grokUsageBarInstalled');
+}
+
+// 이미 패치된 파일은 영어 원본 백업이 있어야만 다시 만들 수 있다.
+// 백업이 없거나 다른 버전의 것이면, 패치본을 원본으로 저장하거나 남의 파일로 덮어쓰기 전에 멈춘다.
+function assertOriginals(p, state, version, messages, backupIsOriginal) {
+  const sameVersion = Boolean(state) && (!state.productVersion || state.productVersion === version);
+  const messagesOk = !looksTranslated(messages) || (sameVersion && backupIsOriginal);
+  const bundlesOk = usageTargets(p).every((target) => !hasUsageBar(target.file)
+    || (sameVersion && fs.existsSync(target.backup) && !hasUsageBar(target.backup)));
+  if (messagesOk && bundlesOk) return;
+  fail([
+    '이미 한글 패치가 적용된 Cursor인데, 이 폴더에는 맞는 영어 원본 백업이 없습니다. 아무것도 바꾸지 않고 멈췄습니다.',
+    '',
+    '해결 방법 (둘 중 하나):',
+    '  1. 처음 패치할 때 쓴 폴더가 있으면, 새 파일을 그 폴더에 덮어쓴 뒤 거기서 실행하세요.',
+    '     (02_유지보수\\backup 폴더는 그 PC의 것을 그대로 두세요.)',
+    '  2. 그 폴더가 없으면, Cursor를 같은 위치에 다시 설치한 뒤 이 폴더의 backup 폴더를 지우고 실행하세요.',
+  ].join('\n'));
+}
+
 function apply(opt) {
   if (!opt.allowRunning && cursorRunning()) {
     fail('Cursor가 실행 중입니다. 트레이까지 종료한 뒤 다시 실행하세요.');
@@ -540,6 +567,10 @@ function apply(opt) {
 
   const current = readText(p.messages);
   const currentSha = sha256(current.buf);
+  const currentMessages = JSON.parse(current.buf.toString('utf8').replace(/^\uFEFF/, ''));
+  const backupSha = fs.existsSync(p.messagesBackup) ? sha256(fs.readFileSync(p.messagesBackup)) : null;
+  const backupIsOriginal = Boolean(state && state.originalSha) && backupSha === state.originalSha;
+  assertOriginals(p, state, product.version, currentMessages, backupIsOriginal);
   if (!state) {
     state = {
       installRoot: path.resolve(opt.root),
@@ -568,10 +599,8 @@ function apply(opt) {
   }
 
   fs.mkdirSync(opt.backup, { recursive: true });
-  const backupSha = fs.existsSync(p.messagesBackup) ? sha256(fs.readFileSync(p.messagesBackup)) : null;
-  const backupIsOriginal = Boolean(state.originalSha) && backupSha === state.originalSha;
   let englishBuf;
-  if (backupIsOriginal && (currentSha === state.originalSha || currentSha === state.patchedSha || !state.patchedSha)) {
+  if (backupIsOriginal && (currentSha === state.originalSha || looksTranslated(currentMessages))) {
     englishBuf = fs.readFileSync(p.messagesBackup);
   } else {
     fs.copyFileSync(p.messages, p.messagesBackup);
@@ -584,10 +613,13 @@ function apply(opt) {
   const keys = loadJson(p.keys);
   const translated = translateMessages(keys, english, pack.contents, dict);
   const body = Buffer.from(JSON.stringify(translated.messages), 'utf8');
-  writeAtomic(p.messages, body);
+  // 중간에 끊겨도 다음 실행이 백업을 알아보도록 먼저 기록한다. pending은 끝까지 마치면 지운다.
   state.productVersion = product.version;
   state.patchedSha = sha256(body);
   state.stats = translated.stats;
+  state.pending = true;
+  writeState(p.state, state);
+  writeAtomic(p.messages, body);
 
   if (fs.existsSync(p.prefs)) {
     const prefs = readText(p.prefs);
@@ -617,6 +649,7 @@ function apply(opt) {
   installLanguagePack(opt, p, pack, state);
   writeExtensionOverlays(p, pack, dict, state);
   clearLanguageCache(p);
+  delete state.pending;
   writeState(p.state, state);
 
   const s = translated.stats;
@@ -633,7 +666,7 @@ function autoApply(opt) {
   if (cursorRunning()) { console.log('Cursor가 실행 중이라 자동 재적용을 건너뜁니다.'); return; }
   const product = loadJson(p.product);
   const currentSha = fs.existsSync(p.messages) ? sha256(fs.readFileSync(p.messages)) : '';
-  if (currentSha === state.patchedSha && product.version === state.productVersion) {
+  if (!state.pending && currentSha === state.patchedSha && product.version === state.productVersion) {
     console.log('패치가 그대로 유지되어 있습니다. 변경 없음.');
     return;
   }
@@ -713,6 +746,37 @@ function report(opt) {
   console.log(state ? '패치 기록 있음' : '패치 기록 없음');
 }
 
+// 이미 패치된 설치본을 임시 폴더에서 재현해, 막아야 할 때 막고 파일을 건드리지 않는지 확인한다.
+function checkGuards(opt, messages) {
+  const p = pathsOf(opt);
+  const mustStop = (label, options) => {
+    const before = sha256(fs.readFileSync(p.messages));
+    let stopped = false;
+    try { apply(options); } catch (error) { stopped = error.message.startsWith('이미 한글 패치가 적용된'); }
+    process.exitCode = 0;
+    if (!stopped) fail(label + ': 멈춰야 합니다.');
+    if (sha256(fs.readFileSync(p.messages)) !== before) fail(label + ': 파일이 바뀌었습니다.');
+  };
+  const fresh = Object.assign({}, opt, { backup: opt.backup + '-fresh' });
+  mustStop('백업 없는 새 폴더', fresh);
+  if (fs.existsSync(fresh.backup)) fail('막았는데 백업 폴더를 만들었습니다.');
+
+  const state = readState(p.state);
+  writeState(p.state, Object.assign({}, state, { productVersion: '1.0.0' }));
+  mustStop('다른 버전의 백업', opt);
+  writeState(p.state, state);
+
+  const bundle = usageTargets(p)[0];
+  fs.mkdirSync(path.dirname(bundle.file), { recursive: true });
+  fs.writeFileSync(bundle.file, '/* __grokUsageBarInstalled */');
+  mustStop('사용량 바 원본 없음', opt);
+  fs.rmSync(bundle.file, { force: true });
+
+  writeState(p.state, Object.assign({}, state, { pending: true, patchedSha: 'interrupted' }));
+  apply(opt);
+  if (JSON.stringify(loadJson(p.messages)) !== JSON.stringify(messages)) fail('중단 후 재적용 결과가 다릅니다.');
+}
+
 function selfCheck() {
   const root = fs.mkdtempSync(path.join(require('os').tmpdir(), 'cursor-ko-'));
   const home = path.join(root, 'home');
@@ -762,6 +826,7 @@ function selfCheck() {
   if (!fs.existsSync(path.join(app, 'extensions', 'cursor-always-local', 'package.nls.ko.json'))) fail('확장 한글 파일 없음');
   apply(opt);
   if (JSON.stringify(loadJson(pathsOf(opt).messages)) !== JSON.stringify(messages)) fail('재적용 결과가 달라졌습니다.');
+  checkGuards(opt, messages);
   restore(opt);
   if (JSON.stringify(loadJson(pathsOf(opt).messages)) !== JSON.stringify(original)) fail('복원 실패');
   const prefsAfter = readText(pathsOf(opt).prefs).text;
