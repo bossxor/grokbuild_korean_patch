@@ -1,4 +1,7 @@
 {
+  "MsCYPh": [
+    "클라우드"
+  ],
   "ui-copy.deployed-agent.role-viewer": [
     "뷰어"
   ],
@@ -730,7 +733,7 @@
     "채팅"
   ],
   "Cloud": [
-    "구름"
+    "클라우드"
   ],
   "Debug": [
     "디버그 에이전트"
@@ -1760,7 +1763,7 @@
     "저장"
   ],
   "files.host-cloud": [
-    "구름"
+    "클라우드"
   ],
   "files.blame-now": [
     "방금"
@@ -4132,7 +4135,7 @@
     "오프라인"
   ],
   "chat.cloud-where-runs-cloud": [
-    "구름"
+    "클라우드"
   ],
   "pr-status.state-open": [
     "미해결"

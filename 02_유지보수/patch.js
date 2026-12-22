@@ -231,6 +231,17 @@ function translateGlass(text, map) {
   }
   return text.replace(pattern, (lit) => (unsafe.has(lit) ? lit : pairs.get(lit)));
 }
+// 설정 화면의 짧은 문구("General", "Open")는 화면에 보이는 속성 자리에서만 바꾼다. 키는 번들에 적힌 그대로다.
+function translateSettings(text, map) {
+  const keys = Object.keys(map);
+  if (!keys.length) return text;
+  const bodies = keys.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const prop = new RegExp(`\\b(label|description|title|children):(\\[?)(["'])(${bodies})\\3`, 'g');
+  text = text.replace(prop, (_, name, open, q, en) => `${name}:${open}${JSON.stringify(map[en])}`);
+  // 왼쪽 목록은 { id: "이름" } 객체라 따로 바꾼다.
+  return text.replace(/\{general:"General","vscode-settings":[^}]*\}/, (obj) =>
+    obj.replace(/:"([^"]*)"/g, (all, en) => (Object.prototype.hasOwnProperty.call(map, en) ? ':' + JSON.stringify(map[en]) : all)));
+}
 function updateDesktopChecksum(p) {
   if (!fs.existsSync(p.product)) return;
   const product = loadJson(p.product);
@@ -244,6 +255,8 @@ function applyGlassKorean(p) {
   const mapPath = path.join(__dirname, 'i18n', 'glass-ko.json');
   if (!fs.existsSync(mapPath)) return;
   const map = loadJson(mapPath);
+  const settingsPath = path.join(__dirname, 'i18n', 'settings-ko.json');
+  const settings = fs.existsSync(settingsPath) ? loadJson(settingsPath) : {};
   const files = [
     path.join(p.app, 'out', 'vs', 'workbench', 'workbench.glass.main.js'),
     path.join(p.app, 'out', 'vs', 'workbench', 'workbench.desktop.main.js'),
@@ -258,10 +271,26 @@ function applyGlassKorean(p) {
     ['No commit has been scored yet', '아직 채점된 커밋이 없습니다'],
     ['Tab Stats:', '탭 통계:'],
     ['Agent Stats:', '에이전트 통계:'],
+    ['"Importing":"Import"', '"가져오는 중":"가져오기"'],
+    ['?"Hide":"Show"', '?"숨기기":"표시"'],
+    ['=\'Reset "Don\\u2019t Ask Again" Dialogs\'', '="\'다시 묻지 않기\' 대화 상자 초기화"'],
+    ['{docs:"Docs",contact:"Contact"}', '{docs:"문서",contact:"문의"}'],
+    ['} submits chat, Enter inserts a newline, and primary actions move to ${', '}로 채팅을 보내고, Enter는 줄 바꿈, 주요 동작 키는 ${'],
+    ['`Submit with ${', '`보내기 키: ${'],
+    ['"Search settings":`Search settings ${', '"설정 검색":`설정 검색 ${'],
+    ['return"Plan, Build, / for skills, @ for context"', 'return"계획, 빌드, /로 스킬, @로 컨텍스트"'],
+    ['return"Plan, search, build anything"', 'return"무엇이든 계획, 검색, 빌드"'],
+    ['return"Ask, learn, brainstorm"', 'return"질문, 학습, 아이디어 정리"'],
+    ['return"Work on explicitly added files (no tools)"', 'return"직접 추가한 파일만 작업 (도구 없음)"'],
+    ['return"Ask follow-ups in the worktree"', 'return"워크트리에서 후속 요청"'],
+    ['return"Add a follow-up"', 'return"후속 메시지 추가"'],
+    ['return"Continue locally"', 'return"로컬에서 계속"'],
+    ['return"Reject, suggest, follow up?"', 'return"거절, 제안, 후속 요청?"'],
+    ['return"Enter additional context about the issue"', 'return"문제에 대한 추가 설명 입력"'],
   ];
   for (const file of files) {
     let text = fs.readFileSync(file, 'utf8');
-    text = translateGlass(text, map);
+    text = translateSettings(translateGlass(text, map), settings);
     for (const [from, to] of extras) text = text.split(from).join(to);
     fs.writeFileSync(file, text);
   }
@@ -778,6 +807,8 @@ function checkGuards(opt, messages) {
 }
 
 function selfCheck() {
+  const shown = translateSettings('label:"Open",id:"Open",children:"Openx"', { Open: '열기' });
+  if (shown !== 'label:"열기",id:"Open",children:"Openx"') fail('설정 번역 실패: ' + shown);
   const root = fs.mkdtempSync(path.join(require('os').tmpdir(), 'cursor-ko-'));
   const home = path.join(root, 'home');
   const appdata = path.join(root, 'appdata');
